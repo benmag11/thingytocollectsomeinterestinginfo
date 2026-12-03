@@ -102,7 +102,11 @@
 }`;
 
   /* ---------------- helpers ---------------- */
-  const sleep = (ms) => new Promise((r) => setTimeout(r, ms)); /* only used when retrying */
+  /* waits and requests that Stop can cut short */
+  const inflight = new Set(), sleepers = new Set();
+  const sleep = (ms) => new Promise((r) => { const t = setTimeout(() => { sleepers.delete(wake); r(); }, ms); const wake = () => { clearTimeout(t); r(); }; sleepers.add(wake); });
+  const cancelAll = () => { for (const c of inflight) { try { c.abort(); } catch (e) { /* already done */ } } for (const w of [...sleepers]) w(); sleepers.clear(); };
+  const halt = () => { if (window.__thingy && window.__thingy.cancelled) throw new Stop('cancelled', 'stopped'); };
   const nf = (n) => Number(n).toLocaleString('en-GB');
   const iso = (t) => new Date(t).toISOString();
   const pad = (n) => String(n).padStart(2, '0');
@@ -133,7 +137,7 @@
     return id ? nice + ' (ID ending ' + id.slice(-5) + ')' : nice;
   };
   class Stop extends Error { constructor(kind, message) { super(message); this.kind = kind; } }
-  const fatal = (e) => !!(e && (e.kind === 'auth' || e.kind === 'cancelled')); /* errors that end the run instead of being noted */
+  const fatal = (e) => !!(e && (e.kind === 'auth' || e.kind === 'cancelled' || e.kind === 'profile')); /* errors that end the run instead of being noted */
 
   /* ---------------- the box (shadow root + top layer, so Amazon's page can't restyle or cover it) ---------------- */
   function makeBox() {
@@ -170,26 +174,43 @@
     card.setAttribute('role', 'status');
     card.setAttribute('aria-live', 'polite');
     root.append(style, card);
-    /* If Amazon has a modal window open, everything outside it is unclickable, so the box goes inside the newest one;
-       once that closes, the box moves back. A light check every second keeps that true between messages. */
+    /* The box must stay clickable. If one of Amazon's own pop-up windows (a modal dialog, maybe inside a component)
+       is on top, everything outside it is unclickable, so the box moves inside whichever one is really on top;
+       once that closes, it moves back. Checked on every message and once a second. */
     let shut = false;
-    const topModal = () => { try { const m = document.querySelectorAll(':modal'); return m.length ? m[m.length - 1] : null; } catch (e) { return null; } };
-    const attach = () => {
-      const want = topModal() || document.documentElement;
-      if (host.parentNode !== want) {
-        try { host.hidePopover && host.hidePopover(); } catch (e) { /* not open */ }
-        want.append(host);
+    const show = () => { if (usePopover) { try { if (!host.matches(':popover-open')) host.showPopover(); } catch (e) { /* top layer not available */ } } };
+    const move = (parent) => { if (host.parentNode === parent) return; try { host.hidePopover && host.hidePopover(); } catch (e) { /* not open */ } parent.append(host); };
+    const isModal = (el) => { try { return !!(el && el.matches && el.matches(':modal')); } catch (e) { return !!(el && el.open && el.tagName === 'DIALOG'); } };
+    const onTop = () => {
+      const r = card.getBoundingClientRect();
+      if (!r.width || !r.height) return null;
+      const x = r.left + Math.min(40, r.width / 2), y = r.top + Math.min(30, r.height / 2);
+      let el = document.elementFromPoint(x, y);
+      for (let i = 0; el && el !== host && el.shadowRoot && i < 10; i++) {
+        const inner = el.shadowRoot.elementFromPoint ? el.shadowRoot.elementFromPoint(x, y) : null;
+        if (!inner || inner === el) break;
+        el = inner;
       }
-      if (usePopover) { try { if (!host.matches(':popover-open')) host.showPopover(); } catch (e) { /* top layer not available */ } }
+      return el;
+    };
+    const attach = () => {
+      if (shut) return;
+      const parent = host.parentNode;
+      if (!host.isConnected || (parent !== document.documentElement && !isModal(parent))) move(document.documentElement);
+      show();
+      const hit = onTop();
+      if (!hit || hit === host) return;
+      const modal = hit.closest ? hit.closest('dialog') : null;
+      if (modal && isModal(modal)) { move(modal); show(); return; }
+      if (usePopover) { try { host.hidePopover(); host.showPopover(); } catch (e) { /* bring it back to the front */ } }
     };
     attach();
-    window.__thingyKeeper = setInterval(() => { if (shut) return; const want = topModal() || document.documentElement; if (host.parentNode !== want || !host.isConnected) attach(); }, 1000);
+    window.__thingyKeeper = setInterval(attach, 1000);
     let pending = null;
     const box = {
       attach,
       show({ title, lines = [], progress = false, buttons = [], choices = [], closable = true }) {
         shut = false;
-        attach();
         if (progress && !buttons.length && box.onStop) buttons = [{ label: 'Stop', onClick: box.onStop }];
         card.replaceChildren();
         const h = document.createElement('div'); h.className = 't'; h.textContent = title; card.append(h);
@@ -221,6 +242,7 @@
           x.setAttribute('aria-label', 'Close'); x.addEventListener('click', () => { shut = true; if (pending) pending('closed'); try { host.hidePopover && host.hidePopover(); } catch (e) { /* not open */ } host.remove(); });
           card.append(x);
         }
+        attach();
       },
       /* show a question and wait for the answer */
       ask(spec) {
@@ -237,17 +259,25 @@
   }
 
   /* ---------------- talking to Amazon Music ---------------- */
-  async function timedFetch(url, opts, ms) {
+  /* the time limit covers reading the answer too, and Stop aborts whatever is in flight */
+  async function timedFetch(url, opts, ms, read) {
     const ctl = typeof AbortController === 'function' ? new AbortController() : null;
+    if (ctl) inflight.add(ctl);
     const timer = ctl ? setTimeout(() => ctl.abort(), ms) : null;
-    try { return await fetch(url, ctl ? Object.assign({}, opts, { signal: ctl.signal }) : opts); }
-    finally { if (timer) clearTimeout(timer); }
+    try {
+      const res = await fetch(url, ctl ? Object.assign({}, opts, { signal: ctl.signal }) : opts);
+      const body = read ? await read(res) : undefined;
+      return { res, body };
+    } finally { if (timer) clearTimeout(timer); if (ctl) inflight.delete(ctl); }
   }
+  const readJson = (r) => r.text().then((t) => { try { return JSON.parse(t); } catch (e) { return null; } });
   const retryAfterMs = (res, fallback) => {
     const h = res.headers && res.headers.get && res.headers.get('retry-after');
     let ms = NaN;
     if (h && /^\d+$/.test(h.trim())) ms = Number(h) * 1000; else if (h) ms = Date.parse(h) - Date.now();
-    return Math.min(Math.max(isFinite(ms) ? ms : fallback, 1000), 90000);
+    ms = Math.max(isFinite(ms) ? ms : fallback, 1000);
+    if (ms > 300000) throw new Stop('failed', 'Amazon asked the thingy to wait ' + Math.ceil(ms / 60000) + ' minutes. Please try again later');
+    return ms;
   };
 
   async function loadConfig() {
@@ -256,13 +286,15 @@
     cu.searchParams.set('skipToken', 'true');
     let lastErr = null;
     for (let attempt = 0; attempt < 4; attempt++) {
-      try {
-        const cr = await timedFetch(cu.href, { method: 'POST', credentials: 'include' }, CFG.timeoutMs);
-        if (cr.status === 429 || cr.status >= 500) { lastErr = new Error('Amazon Music is busy (' + cr.status + ')'); await sleep(retryAfterMs(cr, 3000 * (attempt + 1))); continue; }
-        if (!cr.ok) throw new Error('Amazon Music did not answer (' + cr.status + ')');
-        return await cr.json();
-      } catch (e) { lastErr = e; await sleep(1500 * (attempt + 1)); }
+      halt();
+      let cr, body;
+      try { ({ res: cr, body } = await timedFetch(cu.href, { method: 'POST', credentials: 'include' }, CFG.timeoutMs, readJson)); }
+      catch (e) { halt(); lastErr = new Error(e && e.name === 'AbortError' ? 'Amazon took too long to answer' : 'connection problem'); await sleep(1500 * (attempt + 1)); continue; }
+      if (cr.status === 429 || cr.status >= 500) { lastErr = new Error('Amazon Music is busy (' + cr.status + ')'); await sleep(retryAfterMs(cr, 3000 * (attempt + 1))); continue; }
+      if (!cr.ok || !body) { lastErr = new Error('Amazon Music did not answer (' + cr.status + ')'); await sleep(1500 * (attempt + 1)); continue; }
+      return body;
     }
+    halt();
     throw new Stop('failed', (lastErr && lastErr.message) || 'Amazon Music did not answer');
   }
 
@@ -273,7 +305,7 @@
       const attempts = opt.optional ? 2 : 6;
       let lastErr = null;
       for (let attempt = 0; attempt < attempts; attempt++) {
-        if (window.__thingy && window.__thingy.cancelled) throw new Stop('cancelled', 'stopped');
+        halt();
         const h = {
           'content-type': 'application/json',
           accept: 'application/json',
@@ -290,10 +322,10 @@
         }
         let res, json = null;
         try {
-          res = await timedFetch(endpoint, { method: 'POST', credentials: 'include', headers: h, body: JSON.stringify({ operationName, query, variables: variables || {} }) },
-            opt.optional ? CFG.optionalTimeoutMs : CFG.timeoutMs);
-          json = await res.json().catch(() => null);
+          ({ res, body: json } = await timedFetch(endpoint, { method: 'POST', credentials: 'include', headers: h, body: JSON.stringify({ operationName, query, variables: variables || {} }) },
+            opt.optional ? CFG.optionalTimeoutMs : CFG.timeoutMs, readJson));
         } catch (e) {
+          halt();
           lastErr = new Error(e && e.name === 'AbortError' ? 'Amazon took too long to answer' : 'connection problem');
           if (!opt.optional) onRetry(lastErr.message);
           await sleep(1500 * (attempt + 1)); continue;
@@ -306,10 +338,13 @@
         if (!json) { lastErr = new Error('Amazon sent an unreadable answer (' + res.status + ')'); await sleep(1000); continue; }
         if (opt.needsUser && json.data && json.data.user === null && keyIndex < KEYS.length - 1) { keyIndex++; continue; }
         if (json.errors && json.errors.length && !json.data) {
+          const msg = json.errors.map((e) => [e.message, e.code, e.extensions && e.extensions.code].join(' ')).join(' ');
+          if (/unauthenticated|unauthori[sz]ed|login required|log ?in|sign ?in|not signed|forbidden/i.test(msg)) throw new Stop('auth', 'Amazon says you are signed out');
           throw new Stop('failed', json.errors.map((e) => e.message || e.code || (e.extensions && e.extensions.message)).join('; '));
         }
         return json;
       }
+      halt();
       throw new Stop('failed', (lastErr && lastErr.message) || 'Amazon Music did not answer');
     };
   }
@@ -357,7 +392,7 @@
     onRetry = () => box.show({ title: 'Still trying…', lines: ['Amazon is slow to answer right now. The thingy will keep trying for a minute.', found() ? 'Found ' + nf(found()) + ' plays so far.' : ''], progress: true, closable: false });
 
     /* whose profile is this, and how many profiles does the plan have */
-    let profName = null, profiles = null;
+    let profName = null, profiles = null, advertised = 0;
     try {
       const w = await gql('who', WHO_Q, {}, { needsUser: true });
       if (w.data && w.data.user === null) throw new Stop('auth', 'Amazon says you are signed out');
@@ -366,16 +401,23 @@
     try {
       const pj = await gql('profiles', PROFILES_Q, {}, { optional: true });
       const cur = pj.data && pj.data.profile;
-      profiles = [];
+      if (cur && cur.name) profName = cur.name; /* the profile Amazon Music is set to right now */
+      const list = [];
       for (const g of (pj.data && pj.data.account && pj.data.account.groups && pj.data.account.groups.edges) || []) {
-        for (const e of (g && g.node && g.node.profiles && g.node.profiles.edges) || []) {
+        const pr = g && g.node && g.node.profiles;
+        if (pr && typeof pr.edgeCount === 'number') advertised += pr.edgeCount;
+        for (const e of (pr && pr.edges) || []) {
           /* only roles and types: other family members' names stay out of the file */
-          if (e && e.node) profiles.push({ role: e.role || null, type: e.node.profileType || null, isCurrent: !!(cur && e.node.id === cur.id) });
+          if (e && e.node) list.push({ role: e.role || null, type: e.node.profileType || null, isCurrent: !!(cur && e.node.id === cur.id) });
         }
       }
-    } catch (e) { warnings.push('profiles: ' + e.message); }
-    if (profiles && profiles.length > 1) {
-      const answer = await box.ask({ title: 'Quick check', lines: ['Amazon Music is set to the profile “' + (profName || 'unknown') + '” right now. Is that you?'],
+      if (list.length) profiles = list;
+    } catch (e) { if (e && e.kind === 'cancelled') throw e; warnings.push('profiles: ' + e.message); }
+    /* ask unless Amazon clearly said there is just one profile */
+    if (!profiles || profiles.length > 1 || advertised > profiles.length) {
+      const answer = await box.ask({ title: 'Quick check', lines: profName
+        ? ['Amazon Music is set to the profile “' + profName + '” right now. Is that you?']
+        : ['Is Amazon Music set to your own profile right now? Your picture is at the top of the Amazon Music page.'],
         buttons: [{ label: 'Yes, that\'s me', value: 'yes', primary: true }, { label: 'No', value: 'no' }] });
       if (answer === 'closed') return null;
       if (answer !== 'yes') {
@@ -386,6 +428,8 @@
 
     const readProblems = [];
     let query = HIST_Q, qName = 'exportHistory';
+    let listener = null;
+    const noteProblem = (m) => { if (!readProblems.includes(m)) readProblems.push(m); };
     async function historyPage(vars) {
       for (let pass = 0; pass < 2; pass++) {
         let j;
@@ -397,8 +441,16 @@
         }
         const data = j.data || {};
         if (data.user === null) throw new Stop('auth', 'Amazon says you are signed out');
-        const conn = data.user && data.user.recentTrackPlayback;
-        if (j.errors && j.errors.length) warnings.push(...j.errors.slice(0, 3).map((e) => 'history: ' + (e.message || e.code || 'error')));
+        if (data.user && data.user.id != null) {
+          if (listener == null) listener = String(data.user.id);
+          else if (String(data.user.id) !== listener) throw new Stop('profile', 'The Amazon Music profile changed while the thingy was reading');
+        }
+        const conn0 = data.user && data.user.recentTrackPlayback;
+        const conn = conn0 && Array.isArray(conn0.edges) ? conn0 : null;
+        if (j.errors && j.errors.length) {
+          if (query === HIST_Q) { warnings.push('detailed query reported errors, used the smaller one: ' + (j.errors[0].message || j.errors[0].code || 'error')); query = HIST_Q_MIN; qName = 'exportHistoryMin'; continue; }
+          noteProblem('Amazon reported a problem with some plays: ' + (j.errors[0].message || j.errors[0].code || 'error'));
+        }
         if (conn) return conn;
         if (query === HIST_Q) { query = HIST_Q_MIN; qName = 'exportHistoryMin'; continue; }
         return null;
@@ -417,16 +469,23 @@
 
     /* read Song History, newest first (no timers on this path, so a hidden tab doesn't slow it down) */
     const plays = [];
-    const seen = new Set();
+    const seen = new Map();
+    const fill = (into, from) => { for (const k of Object.keys(from)) if (into[k] == null && from[k] != null) into[k] = from[k]; };
     let oldest = Infinity, newest = -Infinity;
     const add = (edges) => {
       let n = 0;
       for (const e of edges || []) {
         const p = e && normalise(e);
         if (!p) continue;
-        const k = p.t + '|' + (p.track.id || p.track.title) + '|' + devKeyOf(p.device);
-        if (seen.has(k)) continue;
-        seen.add(k); plays.push(p); n++;
+        const k = p.t + '|' + (p.track.id || ((p.track.title || '') + '|' + ((p.track.artists[0] || {}).name || ''))) + '|' + devKeyOf(p.device);
+        const had = seen.get(k);
+        if (had) {
+          fill(had.track, p.track); if (had.track.album && p.track.album) fill(had.track.album, p.track.album);
+          if (!had.track.artists.length && p.track.artists.length) had.track.artists = p.track.artists;
+          if (had.seconds == null && p.seconds != null) had.seconds = p.seconds;
+          continue;
+        }
+        seen.set(k, p); plays.push(p); n++;
         if (p.t < oldest) oldest = p.t;
         if (p.t > newest) newest = p.t;
       }
@@ -454,7 +513,7 @@
       const more = !!(conn.pageInfo && conn.pageInfo.hasNextPage);
       const next = more ? conn.pageInfo.token : null;
       if (!edges.length) { main.stop = more ? 'empty-page-with-more' : 'end-of-history'; main.advertisedMore = more; break; }
-      if (stale >= 3) { main.stop = 'pages-repeating'; main.advertisedMore = more; break; }
+      if (stale >= 8) { main.stop = 'pages-repeating'; main.advertisedMore = more; break; }
       if (!more) { main.stop = 'end-of-history'; break; }
       if (!next) { main.stop = 'missing-cursor'; main.advertisedMore = true; break; }
       if (next === cursor) { main.stop = 'cursor-repeated'; main.advertisedMore = true; break; }
@@ -481,7 +540,7 @@
         const more = !!(conn.pageInfo && conn.pageInfo.hasNextPage);
         const next = more ? conn.pageInfo.token : null;
         if (!raw.length) { windowPass.stop = more ? 'empty-page-with-more' : 'end-of-window'; break; }
-        if (wstale >= 3) { windowPass.stop = 'pages-repeating'; break; }
+        if (wstale >= 8) { windowPass.stop = 'pages-repeating'; break; }
         if (!more) { windowPass.stop = 'end-of-window'; break; }
         if (!next || next === c) { windowPass.stop = 'cursor-problem'; break; }
         c = next;
@@ -491,18 +550,18 @@
     /* does what we got hang together? */
     plays.sort((a, b) => b.t - a.t);
     const reachedStart = plays.some((p) => p.t < localJan1);
-    const haveJanuary = plays.some((p) => { const s = startOf(p); return s >= localJan1 && s < localFeb1; });
+    const haveJanuary = plays.some((p) => p.t >= localJan1 && p.t < localFeb1); /* same rule as the January check */
     const olderDatesCovered = !!(windowPass && windowPass.stop === 'end-of-window');
     if (!['end-of-history', 'passed-start-of-year', 'error'].includes(main.stop) && !reachedStart && !olderDatesCovered) readProblems.push('reading stopped early (' + main.stop + ')');
     if (windowPass && !['end-of-window', 'error'].includes(windowPass.stop)) readProblems.push('reading older dates stopped early (' + windowPass.stop + ')');
-    if (januaryCheck === 'plays found' && !haveJanuary && !reachedStart) readProblems.push('Amazon has January plays that were not collected');
+    if (januaryCheck === 'plays found' && !haveJanuary) readProblems.push('Amazon has January plays that were not collected');
 
     box.show({ title: 'thingy is nearly done…', lines: ['Found ' + nf(plays.length) + ' plays. Adding a few extra details.'], progress: true, closable: false });
 
     /* extras: Amazon's own summaries, liked songs, artist photos (each optional; skipped if the connection is down) */
     let insights = null, previousYears = null, likes = null;
     const extra = async (name, fn) => { if (connectionDown) return; try { await fn(); } catch (e) { if (fatal(e)) throw e; warnings.push(name + ': ' + e.message); if (/connection|too long/.test(e.message)) connectionDown = true; } };
-    await extra('insights', async () => { const ij = await gql('insights', INSIGHTS_Q, {}, { optional: true }); insights = ij.data ? ij.data.user : null; if (ij.errors) warnings.push(...ij.errors.slice(0, 3).map((e) => 'insights: ' + (e.message || e.code))); });
+    await extra('insights', async () => { const ij = await gql('insights', INSIGHTS_Q, {}, { optional: true }); insights = ij.data && ij.data.user ? Object.assign({}, ij.data.user) : null; if (insights) delete insights.id; if (ij.errors) warnings.push(...ij.errors.slice(0, 3).map((e) => 'insights: ' + (e.message || e.code))); });
     await extra('stories', async () => { const sj = await gql('stories', STORIES_Q, {}, { optional: true }); const st = sj.data && sj.data.user && sj.data.user.yir && sj.data.user.yir.stories; if (st) { insights = insights || {}; insights.stories = st; } });
     await extra('previous years', async () => {
       const pj = await gql('previousYears', PREV_Q, {}, { optional: true });
@@ -531,36 +590,15 @@
       } catch (e) { if (fatal(e)) throw e; warnings.push('artists: ' + e.message); }
     }
 
-    /* everything needed to build the file, plus a way to pick up a song that has only just finished */
+    /* everything needed to build the file */
     return {
       cfg, profName, profiles, plays, januaryCheck, readProblems, warnings, main, windowPass, insights, previousYears, likes, artists, startedAt,
       reachedStart: () => plays.some((p) => p.t < localJan1),
-      async refreshNewest() {
-        const conn = await historyPage({ limit: 20, cursor: null, startTime: null, endTime: null });
-        const n = conn ? add((conn.edges || []).filter(Boolean)) : 0;
-        plays.sort((a, b) => b.t - a.t);
-        return n;
-      },
       oldest: () => oldest, newest: () => newest, inYear
     };
   }
 
-  function recentCandidates(r) {
-    const now = Date.now(), out = [], seenKeys = new Set();
-    for (const p of r.plays) {
-      if (now - p.t > CFG.recentMinutes * 60000) break;
-      const thisComputer = !!(p.device.id && r.cfg.deviceId && String(p.device.id) === String(r.cfg.deviceId));
-      const key = devKeyOf(p.device) + '|' + (p.track.id || p.track.title);
-      if (seenKeys.has(key)) continue;
-      seenKeys.add(key);
-      out.push({ deviceKey: devKeyOf(p.device), device: thisComputer ? 'This computer' : devLabel(p.device), family: p.device.family, thisBrowser: thisComputer,
-        song: p.track.title, artist: (p.track.artists[0] || {}).name || null, playedAt: iso(p.t), minutesAgo: Math.max(0, Math.round((now - p.t) / 60000)) });
-      if (out.length >= 4) break;
-    }
-    return out;
-  }
-
-  function buildFile(r, marker) {
+  function buildFile(r) {
     const now = Date.now();
     const devices = {}, tracks = {}, rows = [];
     const merge = (into, from) => { for (const k of Object.keys(from)) if ((into[k] == null || (Array.isArray(into[k]) && !into[k].length)) && from[k] != null) into[k] = from[k]; };
@@ -610,7 +648,6 @@
         thisBrowserDeviceId: r.cfg.deviceId || null,
         profile: { name: r.profName },
         profiles: r.profiles,
-        marker,
         playColumns: ['playedAt_ms', 'trackKey', 'playedSeconds', 'deviceKey', 'containerId', 'skipped'],
         notes: {
           playedAt: 'epoch milliseconds, UTC; roughly when the play finished (start = playedAt - playedSeconds)',
@@ -620,7 +657,7 @@
           releaseDate: 'song release date from Amazon (album.releaseDate for the album)',
           popularity: 'Amazon popularity score for the song (a fraction between 0 and 1 in testing)',
           artists: 'photo and follower count for the 15 most-listened artists of the year, keyed by the artist ID the songs use',
-          marker: 'the song she said she had just played on her phone, which identifies her phone in devices',
+          recentDevices: 'what each device played in the 45 minutes before the export',
           year: 'years and dates are local to timeZone and use each play\'s start time'
         },
         coverage: {
@@ -663,6 +700,7 @@
 
   async function flow(box) {
     const r = await run(box);
+    halt();
     if (!r) return;
     if (r.readProblems.length) {
       const answer = await box.ask({ title: 'Only part of your history came through', lines: [
@@ -677,47 +715,24 @@
       return;
     }
 
-    /* which device is her phone? ask, rather than guess */
-    let marker = { answer: 'no-recent-plays' };
-    for (let checks = 0; checks < 6; checks++) {
-      const cands = recentCandidates(r);
-      let answer;
-      if (cands.length) {
-        answer = await box.ask({ title: 'One quick question', lines: ['Which song did you just play on your phone?'],
-          choices: cands.map((c, i) => ({ label: '“' + (c.song || 'Unknown song') + '”' + (c.artist ? ' by ' + c.artist : ''), sub: c.device + ', ' + (c.minutesAgo ? c.minutesAgo + ' min ago' : 'just now'), value: 'pick:' + i })),
-          buttons: [{ label: 'None of these', value: 'none' }, { label: 'Check again', value: 'check' }] });
-      } else {
-        answer = await box.ask({ title: 'One quick question', lines: ['It hasn\'t spotted a song from your phone yet.',
-          'If you just played one, skip to the next song on your phone (Amazon only notes a song once it stops), wait a few seconds, then press Check again.'],
-          buttons: [{ label: 'Check again', value: 'check', primary: true }, { label: 'Skip this', value: 'skip' }] });
-      }
-      if (answer === 'check') {
-        box.show({ title: 'Checking…', lines: [], progress: true, closable: false });
-        try { await r.refreshNewest(); } catch (e) { if (fatal(e)) throw e; r.warnings.push('check again: ' + e.message); }
-        continue;
-      }
-      if (answer === 'closed') return;
-      if (String(answer).startsWith('pick:')) { const c = cands[Number(String(answer).slice(5))]; marker = Object.assign({ answer: 'picked' }, c); }
-      else marker = { answer: answer === 'none' ? 'none-of-these' : answer === 'skip' ? 'skipped' : String(answer), shown: cands };
-      break;
-    }
-
-    const { out, text } = buildFile(r, marker);
+    const { out, text } = buildFile(r);
     const d = new Date();
-    const name = 'thingy-results-' + d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()) + '-' + pad(d.getHours()) + pad(d.getMinutes()) + '.json';
+    const name = 'thingy-results-' + d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()) + '-' + pad(d.getHours()) + pad(d.getMinutes()) + pad(d.getSeconds()) + '.json';
     const bytes = new Blob([text]).size;
     const ready = await box.ask({ title: 'Your file is ready', lines: [
       out.meta.coverage.complete ? 'It has ' + nf(out.plays.length) + ' plays (' + sizeText(bytes) + ').' : { text: 'It has ' + nf(out.plays.length) + ' plays (' + sizeText(bytes) + '), but some may be missing.', cls: 'warn' },
       'Press Save my file to put it in your Downloads folder.'],
       buttons: [{ label: 'Save my file', value: 'save', primary: true }] });
     if (ready !== 'save') return;
+    halt();
     save(text, name);
     const shareable = (() => { try { const f = new File([text], name, { type: 'application/json' }); return navigator.canShare && navigator.canShare({ files: [f] }) ? f : null; } catch (e) { return null; } })();
     const savedLines = [
       'Your browser should now be saving “' + name + '” (' + sizeText(bytes) + ') to your Downloads folder. If it asks, choose Allow or Save.',
-      { text: 'Last step: send that file to me (on WhatsApp, Messages or email, attach it as a file). Then you can close this box.', cls: '' }
+      { text: 'Last step: send that file to me (on WhatsApp, Messages or email, attach it as a file). Then you can close this box.', cls: '' },
+      bytes > 20e6 ? 'It\'s a big file, so if email says it\'s too large, send it on WhatsApp instead.' : ''
     ];
-    const showSaved = (extra) => box.show({ title: 'Saved!', lines: extra ? savedLines.concat([extra]) : savedLines, buttons: [
+    const showSaved = (extra) => box.show({ title: 'Check your Downloads', lines: extra ? savedLines.concat([extra]) : savedLines, buttons: [
       ...(shareable ? [{ label: 'Send it now', primary: true, onClick: () => { navigator.share({ files: [shareable], title: 'thingy results' }).catch((e) => { if (!e || e.name !== 'AbortError') showSaved({ text: 'Sharing didn\'t work here. Attach the file from your Downloads folder instead.', cls: 'warn' }); }); } }] : []),
       { label: 'Save it again', onClick: () => save(text, name) }] });
     showSaved();
@@ -728,12 +743,14 @@
     const state = window.__thingy = { busy: true, cancelled: false, focus: () => {} };
     const box = makeBox();
     state.focus = () => box.attach();
-    box.onStop = () => { state.cancelled = true; box.show({ title: 'Stopping…', lines: ['You can close this box. Click the thingy bookmark again whenever you like.'] }); };
+    box.onStop = () => { state.cancelled = true; cancelAll(); box.show({ title: 'Stopping…', lines: ['You can close this box. Click the thingy bookmark again whenever you like.'] }); };
     try { await flow(box); }
     catch (err) {
       console.error('[thingy]', err);
       if (err && err.kind === 'cancelled') {
         box.show({ title: 'Stopped', lines: ['Nothing was saved. Click the thingy bookmark again whenever you like.'] });
+      } else if (err && err.kind === 'profile') {
+        box.show({ title: 'Your profile changed', lines: ['Amazon Music switched to a different profile while the thingy was open, so nothing was saved. Check it\'s set to your profile, then click the thingy bookmark again.'] });
       } else if (err && err.kind === 'auth') {
         box.show({ title: 'Please sign in again', lines: ['Amazon signed you out while the thingy was reading. Refresh this page, sign in if it asks, then click the thingy bookmark again.'] });
       } else {
