@@ -107,7 +107,6 @@
   const sleep = (ms) => new Promise((r) => { const t = setTimeout(() => { sleepers.delete(wake); r(); }, ms); const wake = () => { clearTimeout(t); r(); }; sleepers.add(wake); });
   const cancelAll = () => { for (const c of inflight) { try { c.abort(); } catch (e) { /* already done */ } } for (const w of [...sleepers]) w(); sleepers.clear(); };
   const halt = () => { if (window.__thingy && window.__thingy.cancelled) throw new Stop('cancelled', 'stopped'); };
-  const nf = (n) => Number(n).toLocaleString('en-GB');
   const iso = (t) => new Date(t).toISOString();
   const pad = (n) => String(n).padStart(2, '0');
   const localJan1 = new Date(CFG.year, 0, 1).getTime();      /* midnight on 1 January where she is */
@@ -120,7 +119,6 @@
     if (/^\d+$/.test(String(v))) { const n = Number(v); return n < 1e12 ? n * 1000 : n; }
     return Date.parse(v);
   };
-  const sizeText = (bytes) => bytes >= 1e6 ? (bytes / 1e6).toFixed(1) + ' MB' : Math.max(1, Math.round(bytes / 1e3)) + ' KB';
   const devKeyOf = (d) => d.id || d.name || d.family || 'unknown';
   /* Amazon sends no readable device names: the web player's name is null and the iPhone app's
      "name" is just its ID (checked on real plays), so describe the device by its family instead */
@@ -379,7 +377,7 @@
   /* ---------------- one collection run ---------------- */
   async function run(box) {
     const startedAt = Date.now();
-    box.show({ title: 'thingy is starting…', lines: ['Keep this tab open.'], progress: true, closable: false });
+    box.show({ title: 'scheming', lines: ['Keep this tab open.'], progress: true, closable: false });
     const cfg = await loadConfig();
     if (!cfg.customerId) {
       box.show({ title: 'Please sign in first', lines: ['Sign in to Amazon Music (the Sign in button at the top of this page), then click the thingy bookmark again.'] });
@@ -388,8 +386,7 @@
     const tld = location.hostname.replace(/^music\.amazon\./, '');
     const gql = makeGql(cfg, 'https://gql.music.amazon.' + tld + '/');
     const warnings = [];
-    let found = () => 0;
-    onRetry = () => box.show({ title: 'Still trying…', lines: ['Amazon is slow to answer right now. The thingy will keep trying for a minute.', found() ? 'Found ' + nf(found()) + ' plays so far.' : ''], progress: true, closable: false });
+    onRetry = () => box.show({ title: 'scheming', lines: ['Keep this tab open.', 'Amazon is a bit slow right now. The thingy will keep trying.'], progress: true, closable: false });
 
     /* whose profile is this, and how many profiles does the plan have */
     let profName = null, profiles = null, advertised = 0;
@@ -491,9 +488,8 @@
       }
       return n;
     };
-    found = () => plays.length;
     let connectionDown = false;
-    const progress = () => box.show({ title: 'thingy is collecting…', lines: ['Found ' + nf(plays.length) + ' plays so far.', 'Keep this tab open. If you listen a lot this can take a few minutes.'], progress: true, closable: false });
+    const progress = () => box.show({ title: 'scheming', lines: ['Keep this tab open. This can take a few minutes.'], progress: true, closable: false });
     progress();
     const main = { stop: '', pages: 0, advertisedMore: false };
     let cursor = null, stale = 0;
@@ -556,7 +552,7 @@
     if (windowPass && !['end-of-window', 'error'].includes(windowPass.stop)) readProblems.push('reading older dates stopped early (' + windowPass.stop + ')');
     if (januaryCheck === 'plays found' && !haveJanuary) readProblems.push('Amazon has January plays that were not collected');
 
-    box.show({ title: 'thingy is nearly done…', lines: ['Found ' + nf(plays.length) + ' plays. Adding a few extra details.'], progress: true, closable: false });
+    progress();
 
     /* extras: Amazon's own summaries, liked songs, artist photos (each optional; skipped if the connection is down) */
     let insights = null, previousYears = null, likes = null;
@@ -703,14 +699,14 @@
     halt();
     if (!r) return;
     if (r.readProblems.length) {
-      const answer = await box.ask({ title: 'Only part of your history came through', lines: [
-        'Amazon handed over ' + nf(r.plays.length) + ' plays, but it looks like some are missing. This is usually a hiccup on Amazon\'s side.',
-        'Please press Try again. If it keeps happening, save what it found and send me that.'],
+      const answer = await box.ask({ title: 'Only part came through', lines: [
+        'Amazon didn\'t hand everything over. This is usually a hiccup on Amazon\'s side.',
+        'Please press Try again. If it keeps happening, press Save what it found.'],
         buttons: [{ label: 'Try again', value: 'retry', primary: true }, { label: 'Save what it found', value: 'save' }] });
       if (answer === 'retry') return flow(box);
       if (answer !== 'save') return;
     } else if (!r.plays.length) {
-      box.show({ title: 'No listening found', lines: ['Amazon has no listening history for ' + (r.profName ? 'the profile “' + r.profName + '”' : 'this profile') + '.',
+      box.show({ title: 'Nothing found', lines: ['Amazon has nothing for ' + (r.profName ? 'the profile “' + r.profName + '”' : 'this profile') + '.',
         'If you have more than one profile, click your picture at the top of Amazon Music, switch to yours, and click the thingy bookmark again.'] });
       return;
     }
@@ -718,24 +714,12 @@
     const { out, text } = buildFile(r);
     const d = new Date();
     const name = 'thingy-results-' + d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()) + '-' + pad(d.getHours()) + pad(d.getMinutes()) + pad(d.getSeconds()) + '.json';
-    const bytes = new Blob([text]).size;
-    const ready = await box.ask({ title: 'Your file is ready', lines: [
-      out.meta.coverage.complete ? 'It has ' + nf(out.plays.length) + ' plays (' + sizeText(bytes) + ').' : { text: 'It has ' + nf(out.plays.length) + ' plays (' + sizeText(bytes) + '), but some may be missing.', cls: 'warn' },
-      'Press Save my file to put it in your Downloads folder.'],
+    const ready = await box.ask({ title: 'Your file is ready', lines: ['Press Save my file to put it in your Downloads folder.'],
       buttons: [{ label: 'Save my file', value: 'save', primary: true }] });
     if (ready !== 'save') return;
     halt();
     save(text, name);
-    const shareable = (() => { try { const f = new File([text], name, { type: 'application/json' }); return navigator.canShare && navigator.canShare({ files: [f] }) ? f : null; } catch (e) { return null; } })();
-    const savedLines = [
-      'Your browser should now be saving “' + name + '” (' + sizeText(bytes) + ') to your Downloads folder. If it asks, choose Allow or Save.',
-      { text: 'Last step: send that file to me (on WhatsApp, Messages or email, attach it as a file). Then you can close this box.', cls: '' },
-      bytes > 20e6 ? 'It\'s a big file, so if email says it\'s too large, send it on WhatsApp instead.' : ''
-    ];
-    const showSaved = (extra) => box.show({ title: 'Check your Downloads', lines: extra ? savedLines.concat([extra]) : savedLines, buttons: [
-      ...(shareable ? [{ label: 'Send it now', primary: true, onClick: () => { navigator.share({ files: [shareable], title: 'thingy results' }).catch((e) => { if (!e || e.name !== 'AbortError') showSaved({ text: 'Sharing didn\'t work here. Attach the file from your Downloads folder instead.', cls: 'warn' }); }); } }] : []),
-      { label: 'Save it again', onClick: () => save(text, name) }] });
-    showSaved();
+    box.show({ title: 'All done, good job', lines: [], buttons: [{ label: 'Save it again', onClick: () => save(text, name) }] });
     console.log('[thingy] saved', out.meta.coverage);
   }
 
