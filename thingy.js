@@ -35,8 +35,9 @@
         device { id name family }
         playParams { id containerIds selections }
         node {
-          id title duration isrc
-          album { id title }
+          id title duration isrc releaseDate popularity
+          parentalSettings { hasExplicitLanguage }
+          album { id title releaseDate }
           artists { id name }
           contributingArtists { edges { role node { id name } } }
           images { url }
@@ -72,6 +73,17 @@
     alexa: playbackInsights(campaign: YEAR_IN_REVIEW, year: ${CFG.year}) { tracks(deviceFamily: ALEXA) { totalMinutes } }
   }
 }`;
+  /* Amazon's summaries for the two previous years (for a "time machine" comparison) */
+  const PREV_Q = `query previousYears {
+  user {
+    id
+    ${[1, 2].map((k) => `y${CFG.year - k}: playbackInsights(campaign: YEAR_IN_REVIEW, year: ${CFG.year - k}) {
+      startDate endDate
+      tracks(limit: 50) { totalMinutes plays consecutiveDays edges { count minutes node { id __typename ... on Track { title artists { id name } } } } }
+      artists(limit: 50) { distinctCount edges { count minutes minutesPercentile node { id __typename ... on Artist { name } } } }
+    }`).join('\n    ')}
+  }
+}`;
   const STORIES_Q = `query stories {
   user {
     id
@@ -91,12 +103,19 @@
     if (/^\d+$/.test(String(v))) { const n = Number(v); return n < 1e12 ? n * 1000 : n; }
     return Date.parse(v);
   };
+  /* Amazon sends no readable device names: the web player's name is null and the iPhone app's
+     "name" is just its ID (checked on real plays), so describe the device by its family instead */
   const devLabel = (d) => {
-    if (d.name) return d.name;
-    const fam = String(d.family || '').replace(/[_-]+/g, ' ').replace(/([a-z])([A-Z])/g, '$1 $2').trim();
-    const nice = fam ? fam.charAt(0).toUpperCase() + fam.slice(1).toLowerCase() : 'Unknown device';
     const id = String(d.id || '');
-    return id ? nice + ' (ID ending ' + id.slice(-4) + ')' : nice;
+    const name = String(d.name || '');
+    if (name && name !== id && !/^[0-9A-Fa-f-]{16,}$/.test(name)) return name;
+    const fam = String(d.family || '');
+    const nice = /ios|iphone|ipad/i.test(fam) ? 'iPhone or iPad' : /android/i.test(fam) ? 'Android phone or tablet'
+      : /web/i.test(fam) ? 'Web player' : /echo|alexa|knight|doppler|biscuit/i.test(fam) ? 'Echo or Alexa speaker'
+      : /fire.?tv|aftv/i.test(fam) ? 'Fire TV' : /sonos/i.test(fam) ? 'Sonos speaker' : /mac/i.test(fam) ? 'Mac app'
+      : /windows|pc/i.test(fam) ? 'Windows app' : /car|auto/i.test(fam) ? 'Car'
+      : fam ? fam.replace(/[_-]+/g, ' ').replace(/([a-z])([A-Z])/g, '$1 $2').trim() : 'Unknown device';
+    return id ? nice + ' (ID ending ' + id.slice(-5) + ')' : nice;
   };
 
   /* ---------------- the little box (in a shadow root so Amazon's styles can't change it) ---------------- */
@@ -226,7 +245,9 @@
       containerId: (e.playParams && e.playParams.containerIds && e.playParams.containerIds[0]) || null,
       track: {
         id: n.id || null, title: n.title || null, duration: typeof n.duration === 'number' ? n.duration : null, isrc: n.isrc || null,
-        album: n.album ? { id: n.album.id || null, title: n.album.title || null } : null,
+        releaseDate: n.releaseDate || null, popularity: typeof n.popularity === 'number' ? n.popularity : null,
+        explicit: n.parentalSettings ? !!n.parentalSettings.hasExplicitLanguage : null,
+        album: n.album ? { id: n.album.id || null, title: n.album.title || null, releaseDate: n.album.releaseDate || null } : null,
         artists, contributors: contrib,
         image: (n.images && n.images[0] && n.images[0].url) || null
       }
@@ -350,6 +371,11 @@
       const st = sj.data && sj.data.user && sj.data.user.yir && sj.data.user.yir.stories;
       if (st) { insights = insights || {}; insights.stories = st; }
     } catch (e) { errors.push('stories: ' + e.message); }
+    let previousYears = null;
+    try {
+      const pj = await gql('previousYears', PREV_Q, {});
+      if (pj.data && pj.data.user) { previousYears = {}; for (const k of [1, 2]) previousYears[CFG.year - k] = pj.data.user['y' + (CFG.year - k)] || null; }
+    } catch (e) { errors.push('previous years: ' + e.message); }
     let likes = null;
     try {
       const lj = await gql('likes', LIKES_Q, { limit: 1000 });
@@ -389,6 +415,22 @@
       device: r.device, key: r.key, id: r.id, name: r.name, family: r.family, plays: r.plays, minutes: Math.round(r.seconds / 60),
       firstUsed: new Date(r.first).toISOString(), lastUsed: new Date(r.last).toISOString(), lastSong: r.lastSong,
       topArtists: Object.entries(r.artists).sort((a, b) => b[1] - a[1]).slice(0, 3).map((x) => x[0]) }));
+    /* photos and follower counts for the 15 most-listened artists this year (all devices) */
+    const artistSecs = {};
+    for (const p of inYear) { const a = p.track.artists[0]; if (a && a.id) artistSecs[a.id] = (artistSecs[a.id] || 0) + (p.playedDuration == null ? 0 : p.playedDuration / pdDiv); }
+    const topIds = Object.entries(artistSecs).sort((a, b) => b[1] - a[1]).slice(0, 15).map((x) => x[0]).filter((id) => /^[A-Za-z0-9]{6,20}$/.test(id));
+    const artists = {};
+    if (topIds.length) {
+      try {
+        const aq = 'query topArtists { ' + topIds.map((id, i) => 'a' + i + ': artist(id: "' + id + '") { id name followerCount images { url } }').join(' ') + ' }';
+        const aj = await gql('topArtists', aq, {});
+        for (let i = 0; i < topIds.length; i++) {
+          const a = aj.data && aj.data['a' + i];
+          /* keyed by the ID the songs use: Amazon answers with a different "canonical" artist ID */
+          if (a) artists[topIds[i]] = { name: a.name || null, canonicalId: a.id || null, followers: typeof a.followerCount === 'number' ? a.followerCount : null, image: (a.images && a.images[0] && a.images[0].url) || null };
+        }
+      } catch (e) { errors.push('artists: ' + e.message); }
+    }
     const now = Date.now();
     const recentDevices = [];
     for (const p of plays) {
@@ -416,7 +458,10 @@
           playedAt: 'epoch milliseconds, UTC; roughly when the play finished (start = playedAt - playedSeconds)',
           playedSeconds: 'seconds actually listened; plays shorter than about 30 seconds are not in Amazon\'s history at all',
           skipped: 'Amazon\'s skip flag; always 0 in testing, so not reliable',
-          trackDuration: 'seconds'
+          trackDuration: 'seconds',
+          releaseDate: 'song release date from Amazon (album.releaseDate for the album)',
+          popularity: 'Amazon popularity score for the song (scale not documented; higher = more popular)',
+          artists: 'photo and follower count for the 15 most-listened artists of the year, keyed by artist ID'
         },
         coverage: {
           year: CFG.year,
@@ -431,10 +476,12 @@
         recentDevices,
         likes,
         insights,
+        previousYears,
         errors
       },
       devices,
       tracks,
+      artists,
       plays: rows
     };
     const text = JSON.stringify(out);
